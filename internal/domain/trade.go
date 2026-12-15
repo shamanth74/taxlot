@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -52,10 +53,15 @@ type Trade struct {
 	Exchange  Exchange
 	Side      Side
 	TradeDate Date
-	Quantity  int64
-	Price     decimal.Decimal
-	TradeID   string
-	OrderID   string
+	// ExecutedAt is the optional execution timestamp of the trade.
+	// A zero value indicates that intra-day execution time is unavailable.
+	// When non-zero, its calendar date in ExecutedAt's own location must match TradeDate,
+	// and chronological comparisons use instant ordering.
+	ExecutedAt time.Time
+	Quantity   int64
+	Price      decimal.Decimal
+	TradeID    string
+	OrderID    string
 }
 
 // Key returns the comparable deduplication key for t.
@@ -103,6 +109,14 @@ func (t Trade) Validate() error {
 	}
 	if t.TradeDate.IsZero() {
 		errs = append(errs, errors.New("TradeDate: must not be zero"))
+	} else if !t.ExecutedAt.IsZero() {
+		ey, em, ed := t.ExecutedAt.Date()
+		if ey != t.TradeDate.Year() || em != t.TradeDate.Month() || ed != t.TradeDate.Day() {
+			errs = append(errs, fmt.Errorf(
+				"ExecutedAt: calendar date %04d-%02d-%02d does not match TradeDate %s",
+				ey, em, ed, t.TradeDate,
+			))
+		}
 	}
 	if t.Quantity <= 0 {
 		errs = append(errs, fmt.Errorf("Quantity: must be positive, got %d", t.Quantity))

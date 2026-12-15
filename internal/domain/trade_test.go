@@ -105,6 +105,28 @@ func TestTradeValidate(t *testing.T) {
 			wantFields: []string{"TradeDate"},
 		},
 		{
+			name: "valid executed_at matching trade date",
+			mutate: func(tr *Trade) {
+				ist := time.FixedZone("IST", 5*3600+30*60)
+				tr.ExecutedAt = time.Date(2026, time.January, 15, 10, 30, 0, 0, ist)
+			},
+		},
+		{
+			name: "mismatched executed_at date",
+			mutate: func(tr *Trade) {
+				tr.ExecutedAt = time.Date(2026, time.January, 16, 10, 30, 0, 0, time.UTC)
+			},
+			wantFields: []string{"ExecutedAt", "TradeDate"},
+		},
+		{
+			name: "zero trade date with non-zero executed_at reports TradeDate",
+			mutate: func(tr *Trade) {
+				tr.TradeDate = Date{}
+				tr.ExecutedAt = time.Date(2026, time.January, 15, 10, 30, 0, 0, time.UTC)
+			},
+			wantFields: []string{"TradeDate"},
+		},
+		{
 			name:       "zero quantity",
 			mutate:     func(tr *Trade) { tr.Quantity = 0 },
 			wantFields: []string{"Quantity"},
@@ -176,9 +198,10 @@ func TestTradeKey(t *testing.T) {
 		t.Fatalf("NewDate: %v", err)
 	}
 
-	t.Run("equal keys match as map key regardless of price scale", func(t *testing.T) {
+	t.Run("equal keys match as map key regardless of price scale or ExecutedAt", func(t *testing.T) {
 		dup := base
 		dup.Price = decimal.RequireFromString("2500.5")
+		dup.ExecutedAt = time.Date(2026, time.January, 15, 14, 0, 0, 0, time.UTC)
 
 		seen := map[TradeKey]bool{base.Key(): true}
 		if !seen[dup.Key()] {
