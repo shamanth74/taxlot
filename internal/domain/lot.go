@@ -33,6 +33,10 @@ type OpenLot struct {
 	BuyPrice     decimal.Decimal
 	OriginalQty  int64
 	RemainingQty int64
+	// UnverifiedOrder is true when this lot's FIFO queue position or BuyTradeKey
+	// attribution came from an unordered same-price batch (missing or equal
+	// ExecutedAt) rather than a verified chronological order.
+	UnverifiedOrder bool
 }
 
 // HoldingKey returns the FIFO isolation key for l.
@@ -70,6 +74,11 @@ type MatchedLot struct {
 	CostBasis    decimal.Decimal
 	Proceeds     decimal.Decimal
 	RealizedGain decimal.Decimal
+	// UnverifiedOrder is true when BuyTradeKey or SellTradeKey attribution
+	// involved an unordered same-price batch (missing or equal ExecutedAt).
+	// Financial figures are exact, but explanations must not claim verified
+	// intra-day execution order for this pairing.
+	UnverifiedOrder bool
 }
 
 // HoldingKey returns the FIFO isolation key for m.

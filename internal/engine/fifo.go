@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -21,6 +22,8 @@ var (
 	ErrAmbiguousOrder = errors.New("ambiguous same-day trade order")
 	// ErrInsufficientHoldings indicates a SELL trade exceeds available FIFO holdings.
 	ErrInsufficientHoldings = errors.New("insufficient holdings")
+	// ErrQuantityOverflow indicates aggregate share quantities in a holding bucket exceed int64.
+	ErrQuantityOverflow = errors.New("quantity overflow")
 )
 
 // Result contains the complete output of a pure FIFO matching run.
@@ -30,12 +33,24 @@ type Result struct {
 }
 
 type matchedEntry struct {
-	lot      domain.MatchedLot
-	sellTime time.Time
+	lot        domain.MatchedLot
+	sellTime   time.Time
+	consumeSeq int
 }
 
 // MatchFIFO runs deterministic FIFO lot matching per (Broker, Account, ISIN).
 // It never mutates the caller's trades slice and returns no partial results on error.
+//
+// Attribution convention: when same-day trades have missing or equal ExecutedAt
+// timestamps and their order cannot alter financial FIFO outcomes (e.g., partial
+// fills at the same price, or same-price sells consuming uniform prior lots),
+// BuyTradeKey/SellTradeKey attribution falls back deterministically to
+// (Side, Exchange, OrderID, TradeID) and sets UnverifiedOrder=true on affected
+// lots so downstream explanations never claim verified intra-day execution order.
+//
+// Worst-case complexity for N trades across B buckets (with bounded-precision
+// prices): O(N log N) time (sorting buckets and matched output; matching and
+// amortized uniform-lot checks run in O(N) total across all buckets) and O(N) space.
 func MatchFIFO(trades []domain.Trade) (Result, error) {
 	if len(trades) == 0 {
 		return Result{}, nil
@@ -113,36 +128,31 @@ func matchBucket(key domain.HoldingKey, bucket []domain.Trade) ([]matchedEntry, 
 	for dayStart := 0; dayStart < len(bucket); {
 		day := bucket[dayStart].TradeDate
 		dayEnd := dayStart + 1
+		hasZeroTime := bucket[dayStart].ExecutedAt.IsZero()
 		for dayEnd < len(bucket) && bucket[dayEnd].TradeDate == day {
+			if bucket[dayEnd].ExecutedAt.IsZero() {
+				hasZeroTime = true
+			}
 			dayEnd++
 		}
 
 		dayTrades := bucket[dayStart:dayEnd]
-		batches := splitDayIntoBatches(dayTrades)
-
-		for _, batch := range batches {
-			if err := checkBatchOrder(key, batch, queue[head:], availQty); err != nil {
-				return nil, nil, err
-			}
-
-			for _, tr := range batch {
-				switch tr.Side {
-				case domain.SideBuy:
-					queue = append(queue, newOpenLot(tr))
-					availQty += tr.Quantity
-				case domain.SideSell:
-					if availQty < tr.Quantity {
-						return nil, nil, fmt.Errorf(
-							"%w: %+v sell %s on %s requested %d, available %d",
-							ErrInsufficientHoldings, key, tr.TradeID, tr.TradeDate, tr.Quantity, availQty,
-						)
-					}
-					var sellMatches []matchedEntry
-					sellMatches, head = consumeFIFO(tr, queue, head)
-					availQty -= tr.Quantity
-					matched = append(matched, sellMatches...)
+		for batchStart := 0; batchStart < len(dayTrades); {
+			batchEnd := len(dayTrades)
+			if !hasZeroTime {
+				batchEnd = batchStart + 1
+				for batchEnd < len(dayTrades) && dayTrades[batchEnd].ExecutedAt.Equal(dayTrades[batchStart].ExecutedAt) {
+					batchEnd++
 				}
 			}
+
+			batch := dayTrades[batchStart:batchEnd]
+			var err error
+			head, availQty, matched, err = processBatch(key, batch, &queue, head, availQty, matched)
+			if err != nil {
+				return nil, nil, err
+			}
+			batchStart = batchEnd
 		}
 
 		dayStart = dayEnd
@@ -156,87 +166,142 @@ func matchBucket(key domain.HoldingKey, bucket []domain.Trade) ([]matchedEntry, 
 	return matched, openLots, nil
 }
 
-// splitDayIntoBatches groups trades on a single TradeDate into batches whose
-// internal execution order is unknown or tied. If any trade on the date lacks
-// ExecutedAt, the entire day forms one unordered batch.
-func splitDayIntoBatches(dayTrades []domain.Trade) [][]domain.Trade {
-	for _, tr := range dayTrades {
-		if tr.ExecutedAt.IsZero() {
-			return [][]domain.Trade{dayTrades}
+func processBatch(
+	key domain.HoldingKey,
+	batch []domain.Trade,
+	queue *[]domain.OpenLot,
+	head int,
+	availQty int64,
+	matched []matchedEntry,
+) (int, int64, []matchedEntry, error) {
+	if len(batch) == 1 {
+		tr := batch[0]
+		if tr.Side == domain.SideBuy {
+			nextAvail, err := addInt64(availQty, tr.Quantity)
+			if err != nil {
+				return 0, 0, nil, fmt.Errorf("%w: %+v on %s: %w", ErrQuantityOverflow, key, tr.TradeDate, err)
+			}
+			*queue = append(*queue, newOpenLot(tr, false))
+			return head, nextAvail, matched, nil
 		}
+		if availQty < tr.Quantity {
+			return 0, 0, nil, fmt.Errorf(
+				"%w: %+v sell %s on %s requested %d, available %d",
+				ErrInsufficientHoldings, key, tr.TradeID, tr.TradeDate, tr.Quantity, availQty,
+			)
+		}
+		head, matched = consumeFIFO(tr, *queue, head, false, matched)
+		return head, availQty - tr.Quantity, matched, nil
 	}
 
-	var batches [][]domain.Trade
-	for start := 0; start < len(dayTrades); {
-		end := start + 1
-		for end < len(dayTrades) && dayTrades[end].ExecutedAt.Equal(dayTrades[start].ExecutedAt) {
-			end++
-		}
-		batches = append(batches, dayTrades[start:end])
-		start = end
+	unverifiedBuy, unverifiedSell, err := checkBatchOrder(key, batch, (*queue)[head:], availQty)
+	if err != nil {
+		return 0, 0, nil, err
 	}
-	return batches
+
+	// Process sells before buys in a safe unordered batch: checkBatchOrder guarantees
+	// availQty >= totalSellQty, so sells only consume prior lots and decrementing
+	// availQty first prevents transient overflow if availQty + totalBuyQty > MaxInt64.
+	for _, tr := range batch {
+		if tr.Side != domain.SideSell {
+			continue
+		}
+		head, matched = consumeFIFO(tr, *queue, head, unverifiedSell, matched)
+		availQty -= tr.Quantity
+	}
+	for _, tr := range batch {
+		if tr.Side != domain.SideBuy {
+			continue
+		}
+		nextAvail, err := addInt64(availQty, tr.Quantity)
+		if err != nil {
+			return 0, 0, nil, fmt.Errorf("%w: %+v on %s: %w", ErrQuantityOverflow, key, tr.TradeDate, err)
+		}
+		*queue = append(*queue, newOpenLot(tr, unverifiedBuy))
+		availQty = nextAvail
+	}
+	return head, availQty, matched, nil
 }
 
-func checkBatchOrder(key domain.HoldingKey, batch []domain.Trade, open []domain.OpenLot, availQty int64) error {
-	if len(batch) < 2 {
-		return nil
-	}
-
-	var buys, sells []domain.Trade
+// checkBatchOrder verifies in a single pass over batch (plus amortized O(1) per
+// popped lot in consumedLotsUniform) whether an unordered same-day batch can be
+// matched without affecting financial FIFO results.
+func checkBatchOrder(
+	key domain.HoldingKey,
+	batch []domain.Trade,
+	open []domain.OpenLot,
+	availQty int64,
+) (unverifiedBuy bool, unverifiedSell bool, err error) {
+	var buyCount, sellCount int
 	var totalBuyQty, totalSellQty int64
+	var firstBuyPrice, firstSellPrice decimal.Decimal
+	buysUniformPrice := true
+	sellsUniformPrice := true
+
 	for _, tr := range batch {
 		if tr.Side == domain.SideBuy {
-			buys = append(buys, tr)
-			totalBuyQty += tr.Quantity
-		} else {
-			sells = append(sells, tr)
-			totalSellQty += tr.Quantity
+			if buyCount == 0 {
+				firstBuyPrice = tr.Price
+			} else if !tr.Price.Equal(firstBuyPrice) {
+				buysUniformPrice = false
+			}
+			buyCount++
+			totalBuyQty, err = addInt64(totalBuyQty, tr.Quantity)
+			if err != nil {
+				return false, false, fmt.Errorf("%w: %+v on %s buy batch: %w", ErrQuantityOverflow, key, tr.TradeDate, err)
+			}
+			continue
+		}
+
+		if sellCount == 0 {
+			firstSellPrice = tr.Price
+		} else if !tr.Price.Equal(firstSellPrice) {
+			sellsUniformPrice = false
+		}
+		sellCount++
+		totalSellQty, err = addInt64(totalSellQty, tr.Quantity)
+		if err != nil {
+			return false, false, fmt.Errorf("%w: %+v on %s sell batch: %w", ErrQuantityOverflow, key, tr.TradeDate, err)
 		}
 	}
 
-	if availQty+totalBuyQty < totalSellQty {
-		return fmt.Errorf(
+	// Compare availQty + totalBuyQty < totalSellQty without overflowing int64.
+	if availQty < totalSellQty && totalBuyQty < totalSellQty-availQty {
+		return false, false, fmt.Errorf(
 			"%w: %+v on %s requested %d shares across %d sells, available %d",
-			ErrInsufficientHoldings, key, batch[0].TradeDate, totalSellQty, len(sells), availQty+totalBuyQty,
+			ErrInsufficientHoldings, key, batch[0].TradeDate, totalSellQty, sellCount, availQty+totalBuyQty,
 		)
 	}
 
-	if len(buys) > 0 && len(sells) > 0 && availQty < totalSellQty {
-		return fmt.Errorf(
+	if buyCount > 0 && sellCount > 0 && availQty < totalSellQty {
+		return false, false, fmt.Errorf(
 			"%w: %+v on %s has %d buys and %d sells without distinct execution times, and prior holdings (%d) are less than sell quantity (%d)",
-			ErrAmbiguousOrder, key, batch[0].TradeDate, len(buys), len(sells), availQty, totalSellQty,
+			ErrAmbiguousOrder, key, batch[0].TradeDate, buyCount, sellCount, availQty, totalSellQty,
 		)
 	}
 
-	if len(buys) >= 2 && !allSamePrice(buys) {
-		return fmt.Errorf(
+	if buyCount >= 2 && !buysUniformPrice {
+		return false, false, fmt.Errorf(
 			"%w: %+v on %s has %d buys at different prices without distinct execution times",
-			ErrAmbiguousOrder, key, batch[0].TradeDate, len(buys),
+			ErrAmbiguousOrder, key, batch[0].TradeDate, buyCount,
 		)
 	}
 
-	if len(sells) >= 2 && (!allSamePrice(sells) || !consumedLotsUniform(open, totalSellQty)) {
-		return fmt.Errorf(
+	if sellCount >= 2 && (!sellsUniformPrice || !consumedLotsUniform(open, totalSellQty)) {
+		return false, false, fmt.Errorf(
 			"%w: %+v on %s has %d sells whose matched lots depend on intra-day order",
-			ErrAmbiguousOrder, key, batch[0].TradeDate, len(sells),
+			ErrAmbiguousOrder, key, batch[0].TradeDate, sellCount,
 		)
 	}
 
-	return nil
+	return buyCount >= 2, sellCount >= 2, nil
 }
 
-func allSamePrice(trades []domain.Trade) bool {
-	if len(trades) < 2 {
-		return true
+func addInt64(a, b int64) (int64, error) {
+	if a > math.MaxInt64-b {
+		return 0, fmt.Errorf("%d + %d exceeds int64", a, b)
 	}
-	ref := trades[0].Price
-	for _, tr := range trades[1:] {
-		if !tr.Price.Equal(ref) {
-			return false
-		}
-	}
-	return true
+	return a + b, nil
 }
 
 func consumedLotsUniform(open []domain.OpenLot, qty int64) bool {
@@ -258,25 +323,32 @@ func consumedLotsUniform(open []domain.OpenLot, qty int64) bool {
 	return rem == 0
 }
 
-func newOpenLot(tr domain.Trade) domain.OpenLot {
+func newOpenLot(tr domain.Trade, unverifiedOrder bool) domain.OpenLot {
 	return domain.OpenLot{
-		Broker:       tr.Broker,
-		Account:      tr.Account,
-		ISIN:         tr.ISIN,
-		Symbol:       tr.Symbol,
-		Exchange:     tr.Exchange,
-		BuyTradeKey:  tr.Key(),
-		BuyOrderID:   tr.OrderID,
-		BuyDate:      tr.TradeDate,
-		BuyPrice:     tr.Price,
-		OriginalQty:  tr.Quantity,
-		RemainingQty: tr.Quantity,
+		Broker:          tr.Broker,
+		Account:         tr.Account,
+		ISIN:            tr.ISIN,
+		Symbol:          tr.Symbol,
+		Exchange:        tr.Exchange,
+		BuyTradeKey:     tr.Key(),
+		BuyOrderID:      tr.OrderID,
+		BuyDate:         tr.TradeDate,
+		BuyPrice:        tr.Price,
+		OriginalQty:     tr.Quantity,
+		RemainingQty:    tr.Quantity,
+		UnverifiedOrder: unverifiedOrder,
 	}
 }
 
-func consumeFIFO(sell domain.Trade, queue []domain.OpenLot, head int) ([]matchedEntry, int) {
+func consumeFIFO(
+	sell domain.Trade,
+	queue []domain.OpenLot,
+	head int,
+	unverifiedSell bool,
+	matched []matchedEntry,
+) (int, []matchedEntry) {
 	rem := sell.Quantity
-	var matches []matchedEntry
+	seq := 0
 
 	for rem > 0 {
 		lot := &queue[head]
@@ -287,31 +359,34 @@ func consumeFIFO(sell domain.Trade, queue []domain.OpenLot, head int) ([]matched
 		proceeds := sell.Price.Mul(qtyDec)
 		gain := proceeds.Sub(costBasis)
 
-		matches = append(matches, matchedEntry{
+		matched = append(matched, matchedEntry{
 			lot: domain.MatchedLot{
-				Broker:       sell.Broker,
-				Account:      sell.Account,
-				ISIN:         sell.ISIN,
-				BuySymbol:    lot.Symbol,
-				SellSymbol:   sell.Symbol,
-				BuyExchange:  lot.Exchange,
-				SellExchange: sell.Exchange,
-				BuyTradeKey:  lot.BuyTradeKey,
-				SellTradeKey: sell.Key(),
-				BuyOrderID:   lot.BuyOrderID,
-				SellOrderID:  sell.OrderID,
-				BuyDate:      lot.BuyDate,
-				SellDate:     sell.TradeDate,
-				Quantity:     qty,
-				BuyPrice:     lot.BuyPrice,
-				SellPrice:    sell.Price,
-				CostBasis:    costBasis,
-				Proceeds:     proceeds,
-				RealizedGain: gain,
+				Broker:          sell.Broker,
+				Account:         sell.Account,
+				ISIN:            sell.ISIN,
+				BuySymbol:       lot.Symbol,
+				SellSymbol:      sell.Symbol,
+				BuyExchange:     lot.Exchange,
+				SellExchange:    sell.Exchange,
+				BuyTradeKey:     lot.BuyTradeKey,
+				SellTradeKey:    sell.Key(),
+				BuyOrderID:      lot.BuyOrderID,
+				SellOrderID:     sell.OrderID,
+				BuyDate:         lot.BuyDate,
+				SellDate:        sell.TradeDate,
+				Quantity:        qty,
+				BuyPrice:        lot.BuyPrice,
+				SellPrice:       sell.Price,
+				CostBasis:       costBasis,
+				Proceeds:        proceeds,
+				RealizedGain:    gain,
+				UnverifiedOrder: lot.UnverifiedOrder || unverifiedSell,
 			},
-			sellTime: sell.ExecutedAt,
+			sellTime:   sell.ExecutedAt,
+			consumeSeq: seq,
 		})
 
+		seq++
 		lot.RemainingQty -= qty
 		rem -= qty
 		if lot.RemainingQty == 0 {
@@ -319,7 +394,7 @@ func consumeFIFO(sell domain.Trade, queue []domain.OpenLot, head int) ([]matched
 		}
 	}
 
-	return matches, head
+	return head, matched
 }
 
 func compareHoldingKeys(a, b domain.HoldingKey) int {
@@ -332,6 +407,8 @@ func compareHoldingKeys(a, b domain.HoldingKey) int {
 
 // compareTrades defines a consistent, transitive, deterministic total order over
 // trades within a HoldingKey bucket, including when ExecutedAt is zero or equal.
+// For unordered same-price batches, the trailing (Side, Exchange, OrderID, TradeID)
+// keys provide deterministic tie-breaking only and not verified execution order.
 func compareTrades(a, b domain.Trade) int {
 	return cmp.Or(
 		a.TradeDate.Compare(b.TradeDate),
@@ -368,9 +445,6 @@ func compareMatchedEntries(a, b matchedEntry) int {
 		cmp.Compare(ma.SellExchange, mb.SellExchange),
 		cmp.Compare(ma.SellOrderID, mb.SellOrderID),
 		cmp.Compare(ma.SellTradeKey.TradeID, mb.SellTradeKey.TradeID),
-		ma.BuyDate.Compare(mb.BuyDate),
-		cmp.Compare(ma.BuyExchange, mb.BuyExchange),
-		cmp.Compare(ma.BuyOrderID, mb.BuyOrderID),
-		cmp.Compare(ma.BuyTradeKey.TradeID, mb.BuyTradeKey.TradeID),
+		cmp.Compare(a.consumeSeq, b.consumeSeq),
 	)
 }

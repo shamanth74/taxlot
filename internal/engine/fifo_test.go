@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -60,8 +61,8 @@ func assertInvariants(t *testing.T, trades []domain.Trade, res Result) {
 	t.Helper()
 
 	type totals struct {
-		buyQty    int64
-		sellQty   int64
+		buyQty    decimal.Decimal
+		sellQty   decimal.Decimal
 		buyValue  decimal.Decimal
 		sellValue decimal.Decimal
 	}
@@ -80,26 +81,27 @@ func assertInvariants(t *testing.T, trades []domain.Trade, res Result) {
 
 	for _, tr := range trades {
 		tot := getTotals(tr.HoldingKey())
-		val := tr.Price.Mul(decimal.NewFromInt(tr.Quantity))
+		qtyDec := decimal.NewFromInt(tr.Quantity)
+		val := tr.Price.Mul(qtyDec)
 		if tr.Side == domain.SideBuy {
-			tot.buyQty += tr.Quantity
+			tot.buyQty = tot.buyQty.Add(qtyDec)
 			tot.buyValue = tot.buyValue.Add(val)
 			buyQtyByTrade[tr.Key()] = tr.Quantity
 		} else {
-			tot.sellQty += tr.Quantity
+			tot.sellQty = tot.sellQty.Add(qtyDec)
 			tot.sellValue = tot.sellValue.Add(val)
 			sellQtyByTrade[tr.Key()] = tr.Quantity
 		}
 	}
 
-	matchedQtyByBucket := make(map[domain.HoldingKey]int64)
-	openQtyByBucket := make(map[domain.HoldingKey]int64)
+	matchedQtyByBucket := make(map[domain.HoldingKey]decimal.Decimal)
+	openQtyByBucket := make(map[domain.HoldingKey]decimal.Decimal)
 	costBasisByBucket := make(map[domain.HoldingKey]decimal.Decimal)
 	proceedsByBucket := make(map[domain.HoldingKey]decimal.Decimal)
 	openCostByBucket := make(map[domain.HoldingKey]decimal.Decimal)
 
-	usedBuyQty := make(map[domain.TradeKey]int64)
-	usedSellQty := make(map[domain.TradeKey]int64)
+	usedBuyQty := make(map[domain.TradeKey]decimal.Decimal)
+	usedSellQty := make(map[domain.TradeKey]decimal.Decimal)
 
 	for _, m := range res.MatchedLots {
 		if m.Quantity <= 0 {
@@ -124,31 +126,32 @@ func assertInvariants(t *testing.T, trades []domain.Trade, res Result) {
 		}
 
 		hk := m.HoldingKey()
-		matchedQtyByBucket[hk] += m.Quantity
+		matchedQtyByBucket[hk] = matchedQtyByBucket[hk].Add(qtyDec)
 		costBasisByBucket[hk] = costBasisByBucket[hk].Add(m.CostBasis)
 		proceedsByBucket[hk] = proceedsByBucket[hk].Add(m.Proceeds)
-		usedBuyQty[m.BuyTradeKey] += m.Quantity
-		usedSellQty[m.SellTradeKey] += m.Quantity
+		usedBuyQty[m.BuyTradeKey] = usedBuyQty[m.BuyTradeKey].Add(qtyDec)
+		usedSellQty[m.SellTradeKey] = usedSellQty[m.SellTradeKey].Add(qtyDec)
 	}
 
 	for _, o := range res.OpenLots {
 		if o.RemainingQty <= 0 || o.RemainingQty > o.OriginalQty {
 			t.Fatalf("OpenLot invalid RemainingQty=%d OriginalQty=%d", o.RemainingQty, o.OriginalQty)
 		}
+		qtyDec := decimal.NewFromInt(o.RemainingQty)
 		hk := o.HoldingKey()
-		openQtyByBucket[hk] += o.RemainingQty
+		openQtyByBucket[hk] = openQtyByBucket[hk].Add(qtyDec)
 		openCostByBucket[hk] = openCostByBucket[hk].Add(o.RemainingCost())
-		usedBuyQty[o.BuyTradeKey] += o.RemainingQty
+		usedBuyQty[o.BuyTradeKey] = usedBuyQty[o.BuyTradeKey].Add(qtyDec)
 	}
 
 	for hk, tot := range byBucket {
 		mQty := matchedQtyByBucket[hk]
 		oQty := openQtyByBucket[hk]
-		if tot.sellQty != mQty {
-			t.Fatalf("bucket %+v sellQty=%d != matchedQty=%d", hk, tot.sellQty, mQty)
+		if !tot.sellQty.Equal(mQty) {
+			t.Fatalf("bucket %+v sellQty=%s != matchedQty=%s", hk, tot.sellQty, mQty)
 		}
-		if tot.buyQty != mQty+oQty {
-			t.Fatalf("bucket %+v buyQty=%d != matched+open (%d+%d)", hk, tot.buyQty, mQty, oQty)
+		if !tot.buyQty.Equal(mQty.Add(oQty)) {
+			t.Fatalf("bucket %+v buyQty=%s != matched+open (%s+%s)", hk, tot.buyQty, mQty, oQty)
 		}
 		totalCost := costBasisByBucket[hk].Add(openCostByBucket[hk])
 		if !tot.buyValue.Equal(totalCost) {
@@ -160,13 +163,13 @@ func assertInvariants(t *testing.T, trades []domain.Trade, res Result) {
 	}
 
 	for tk, want := range buyQtyByTrade {
-		if got := usedBuyQty[tk]; got != want {
-			t.Fatalf("buy trade %+v accounted qty=%d, want %d", tk, got, want)
+		if got := usedBuyQty[tk]; !got.Equal(decimal.NewFromInt(want)) {
+			t.Fatalf("buy trade %+v accounted qty=%s, want %d", tk, got, want)
 		}
 	}
 	for tk, want := range sellQtyByTrade {
-		if got := usedSellQty[tk]; got != want {
-			t.Fatalf("sell trade %+v accounted qty=%d, want %d", tk, got, want)
+		if got := usedSellQty[tk]; !got.Equal(decimal.NewFromInt(want)) {
+			t.Fatalf("sell trade %+v accounted qty=%s, want %d", tk, got, want)
 		}
 	}
 }
@@ -186,6 +189,7 @@ func assertResultsEqual(t *testing.T, got, want Result) {
 			g.BuyDate != w.BuyDate ||
 			g.SellDate != w.SellDate ||
 			g.Quantity != w.Quantity ||
+			g.UnverifiedOrder != w.UnverifiedOrder ||
 			!g.BuyPrice.Equal(w.BuyPrice) ||
 			!g.SellPrice.Equal(w.SellPrice) ||
 			!g.CostBasis.Equal(w.CostBasis) ||
@@ -205,6 +209,7 @@ func assertResultsEqual(t *testing.T, got, want Result) {
 			g.BuyDate != w.BuyDate ||
 			g.OriginalQty != w.OriginalQty ||
 			g.RemainingQty != w.RemainingQty ||
+			g.UnverifiedOrder != w.UnverifiedOrder ||
 			!g.BuyPrice.Equal(w.BuyPrice) {
 			t.Fatalf("OpenLots[%d] mismatch:\ngot:  %+v\nwant: %+v", i, g, w)
 		}
@@ -803,5 +808,197 @@ func TestCompareTradesTransitivity(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestMatchFIFOQuantityOverflow(t *testing.T) {
+	const (
+		broker  = "zerodha"
+		account = "AB1234"
+		isin    = "INE002A01018"
+		sym     = "RELIANCE"
+	)
+
+	halfPlus := int64(math.MaxInt64/2) + 10
+
+	t.Run("rejects cumulative availQty overflow across dates", func(t *testing.T) {
+		trades := []domain.Trade{
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-10", time.Time{}, math.MaxInt64, "10.00", "T1", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-11", time.Time{}, 1, "10.00", "T2", "O2"),
+		}
+		res, err := MatchFIFO(trades)
+		if !errors.Is(err, ErrQuantityOverflow) {
+			t.Fatalf("err = %v, want ErrQuantityOverflow", err)
+		}
+		if len(res.MatchedLots) != 0 || len(res.OpenLots) != 0 {
+			t.Fatalf("expected empty Result on error, got %+v", res)
+		}
+	})
+
+	t.Run("rejects totalBuyQty overflow in same-day batch", func(t *testing.T) {
+		trades := []domain.Trade{
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-10", time.Time{}, math.MaxInt64, "10.00", "T1", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-10", time.Time{}, 1, "10.00", "T2", "O2"),
+		}
+		res, err := MatchFIFO(trades)
+		if !errors.Is(err, ErrQuantityOverflow) {
+			t.Fatalf("err = %v, want ErrQuantityOverflow", err)
+		}
+		if len(res.MatchedLots) != 0 || len(res.OpenLots) != 0 {
+			t.Fatalf("expected empty Result on error, got %+v", res)
+		}
+	})
+
+	t.Run("rejects totalSellQty overflow in same-day batch", func(t *testing.T) {
+		trades := []domain.Trade{
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-05", time.Time{}, math.MaxInt64, "10.00", "T0", "O0"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-01-10", time.Time{}, math.MaxInt64, "12.00", "T1", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-01-10", time.Time{}, 1, "12.00", "T2", "O2"),
+		}
+		res, err := MatchFIFO(trades)
+		if !errors.Is(err, ErrQuantityOverflow) {
+			t.Fatalf("err = %v, want ErrQuantityOverflow", err)
+		}
+		if len(res.MatchedLots) != 0 || len(res.OpenLots) != 0 {
+			t.Fatalf("expected empty Result on error, got %+v", res)
+		}
+	})
+
+	t.Run("availQty plus totalBuyQty overflow does not falsely trigger ErrInsufficientHoldings", func(t *testing.T) {
+		trades := []domain.Trade{
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-05", time.Time{}, halfPlus, "10.00", "T0", "O0"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-10", time.Time{}, halfPlus, "10.00", "T1", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-01-10", time.Time{}, math.MaxInt64, "12.00", "T2", "O2"),
+		}
+		res, err := MatchFIFO(trades)
+		if !errors.Is(err, ErrAmbiguousOrder) {
+			t.Fatalf("err = %v, want ErrAmbiguousOrder", err)
+		}
+		if len(res.MatchedLots) != 0 || len(res.OpenLots) != 0 {
+			t.Fatalf("expected empty Result on error, got %+v", res)
+		}
+	})
+
+	t.Run("valid MaxInt64 round-trip and sell-before-buy batch succeed without overflow", func(t *testing.T) {
+		trades := []domain.Trade{
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-05", time.Time{}, math.MaxInt64, "10.00", "T1", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-01-06", time.Time{}, math.MaxInt64, "12.00", "T2", "O2"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-07", time.Time{}, halfPlus, "11.00", "T3", "O3"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-08", time.Time{}, halfPlus, "11.50", "T4", "O4"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-01-08", time.Time{}, halfPlus, "13.00", "T5", "O5"),
+		}
+		res, err := MatchFIFO(trades)
+		if err != nil {
+			t.Fatalf("MatchFIFO() unexpected error: %v", err)
+		}
+		assertInvariants(t, trades, res)
+		if len(res.MatchedLots) != 2 || len(res.OpenLots) != 1 || res.OpenLots[0].RemainingQty != halfPlus {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+}
+
+func TestMatchFIFOUnverifiedOrderAttribution(t *testing.T) {
+	const (
+		broker  = "zerodha"
+		account = "AB1234"
+		isin    = "INE002A01018"
+		sym     = "RELIANCE"
+	)
+
+	t.Run("same-price unordered buys propagate UnverifiedOrder to OpenLot and MatchedLot", func(t *testing.T) {
+		trades := []domain.Trade{
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-10", time.Time{}, 4, "100.00", "T1", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-10", time.Time{}, 6, "100.00", "T2", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-02-01", time.Time{}, 7, "120.00", "T3", "O2"),
+		}
+		res, err := MatchFIFO(trades)
+		if err != nil {
+			t.Fatalf("MatchFIFO() unexpected error: %v", err)
+		}
+		assertInvariants(t, trades, res)
+		if len(res.MatchedLots) != 2 || len(res.OpenLots) != 1 {
+			t.Fatalf("unexpected counts: matched=%d open=%d", len(res.MatchedLots), len(res.OpenLots))
+		}
+		for i, m := range res.MatchedLots {
+			if !m.UnverifiedOrder {
+				t.Fatalf("MatchedLots[%d].UnverifiedOrder = false, want true", i)
+			}
+		}
+		if !res.OpenLots[0].UnverifiedOrder {
+			t.Fatalf("OpenLots[0].UnverifiedOrder = false, want true")
+		}
+	})
+
+	t.Run("same-price unordered sells mark MatchedLots UnverifiedOrder without tainting prior OpenLot", func(t *testing.T) {
+		trades := []domain.Trade{
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-05", time.Time{}, 20, "100.00", "T0", "O0"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-02-01", time.Time{}, 5, "120.00", "T1", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-02-01", time.Time{}, 7, "120.00", "T2", "O1"),
+		}
+		res, err := MatchFIFO(trades)
+		if err != nil {
+			t.Fatalf("MatchFIFO() unexpected error: %v", err)
+		}
+		assertInvariants(t, trades, res)
+		for i, m := range res.MatchedLots {
+			if !m.UnverifiedOrder {
+				t.Fatalf("MatchedLots[%d].UnverifiedOrder = false, want true", i)
+			}
+		}
+		if res.OpenLots[0].UnverifiedOrder {
+			t.Fatalf("OpenLots[0].UnverifiedOrder = true, want false for verified prior buy")
+		}
+	})
+
+	t.Run("distinct timestamps and non-interacting same-day buy+sell keep UnverifiedOrder false", func(t *testing.T) {
+		trades := []domain.Trade{
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-01-05", istTime(t, "2025-01-05", 9, 30, 0), 20, "100.00", "T0", "O0"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideBuy, "2025-02-01", time.Time{}, 10, "115.00", "T1", "O1"),
+			makeTrade(t, broker, account, isin, sym, domain.ExchangeNSE, domain.SideSell, "2025-02-01", time.Time{}, 10, "130.00", "T2", "O2"),
+		}
+		res, err := MatchFIFO(trades)
+		if err != nil {
+			t.Fatalf("MatchFIFO() unexpected error: %v", err)
+		}
+		assertInvariants(t, trades, res)
+		if res.MatchedLots[0].UnverifiedOrder {
+			t.Fatalf("MatchedLots[0].UnverifiedOrder = true, want false")
+		}
+		if res.OpenLots[0].UnverifiedOrder || res.OpenLots[1].UnverifiedOrder {
+			t.Fatalf("OpenLots unexpectedly marked UnverifiedOrder: %+v", res.OpenLots)
+		}
+	})
+}
+
+func TestMatchFIFOConsumptionOrderPreservedWithinSell(t *testing.T) {
+	// Two same-day purchases whose BuyOrderID and BuyTradeID sort REVERSE to
+	// their ExecutedAt timestamps: "O2"/"10" executes at 09:30, "O1"/"9" at 12:00.
+	// MatchedLots for a single sell spanning both must remain in true FIFO order
+	// (09:30 lot first, 12:00 lot second), not re-sorted by BuyOrderID/BuyTradeID.
+	trades := []domain.Trade{
+		makeTrade(t, "zerodha", "AB1234", "INE002A01018", "RELIANCE", domain.ExchangeNSE, domain.SideBuy, "2025-01-10", istTime(t, "2025-01-10", 12, 0, 0), 10, "200.00", "9", "O1"),
+		makeTrade(t, "zerodha", "AB1234", "INE002A01018", "RELIANCE", domain.ExchangeNSE, domain.SideBuy, "2025-01-10", istTime(t, "2025-01-10", 9, 30, 0), 10, "100.00", "10", "O2"),
+		makeTrade(t, "zerodha", "AB1234", "INE002A01018", "RELIANCE", domain.ExchangeNSE, domain.SideSell, "2025-02-01", istTime(t, "2025-02-01", 14, 0, 0), 15, "250.00", "1", "O3"),
+		makeTrade(t, "zerodha", "AB1234", "INE002A01018", "RELIANCE", domain.ExchangeNSE, domain.SideSell, "2025-02-01", istTime(t, "2025-02-01", 15, 0, 0), 5, "260.00", "2", "O4"),
+	}
+
+	res, err := MatchFIFO(trades)
+	if err != nil {
+		t.Fatalf("MatchFIFO() unexpected error: %v", err)
+	}
+	assertInvariants(t, trades, res)
+
+	if len(res.MatchedLots) != 3 {
+		t.Fatalf("len(MatchedLots) = %d, want 3", len(res.MatchedLots))
+	}
+	if res.MatchedLots[0].BuyTradeKey.TradeID != "10" || !res.MatchedLots[0].BuyPrice.Equal(decimal.RequireFromString("100.00")) || res.MatchedLots[0].Quantity != 10 {
+		t.Fatalf("MatchedLots[0] = %+v, want earlier buy TradeID=10 qty=10 @ 100.00", res.MatchedLots[0])
+	}
+	if res.MatchedLots[1].BuyTradeKey.TradeID != "9" || !res.MatchedLots[1].BuyPrice.Equal(decimal.RequireFromString("200.00")) || res.MatchedLots[1].Quantity != 5 {
+		t.Fatalf("MatchedLots[1] = %+v, want later buy TradeID=9 qty=5 @ 200.00", res.MatchedLots[1])
+	}
+	if res.MatchedLots[2].SellTradeKey.TradeID != "2" || res.MatchedLots[2].BuyTradeKey.TradeID != "9" || res.MatchedLots[2].Quantity != 5 {
+		t.Fatalf("MatchedLots[2] = %+v, want second sell TradeID=2 consuming TradeID=9 qty=5", res.MatchedLots[2])
 	}
 }
